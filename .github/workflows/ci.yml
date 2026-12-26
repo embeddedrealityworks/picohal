@@ -141,13 +141,13 @@ jobs:
           cpp_args = ['-fprofile-instr-generate', '-fcoverage-mapping']
           cpp_link_args = ['-fprofile-instr-generate']
           EOF
-          tests=$(echo tests/host/{analog,buses,clocks,gpio}_test)
+          tests=$(echo tests/host/{analog,buses,clocks,dma,gpio,multicore,rtc,usb}_test)
           for board in pico pico2; do
             meson setup "build-$board" --native-file native.ini \
               --cross-file "$RUNNER_TEMP/toolchain.ini" --cross-file "boards/$board.ini"
             ninja -C "build-$board" $tests
             LLVM_PROFILE_FILE="$PWD/cov/$board-%p.profraw" \
-              meson test -C "build-$board" --no-rebuild --print-errorlogs analog buses clocks gpio
+              meson test -C "build-$board" --no-rebuild --print-errorlogs analog buses clocks dma gpio multicore rtc usb
           done
       - name: Report
         run: |

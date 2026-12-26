@@ -15,6 +15,7 @@
 /// shortcut: core 0 only; stop core 1 too once it runs code from flash.
 #include <hal/flash.hpp>
 #include <hal/platform/clocks.hpp>
+#include <hal/platform/detail/park.hpp>
 #include <hal/platform/detail/rom.hpp>
 #include <hal/sender.hpp>
 
@@ -56,8 +57,12 @@ namespace detail {
   /// src/flash_ram.cpp, in RAM.
   extern "C" void erworks_flash_run(flash_job const *job);
 
-  /// Runs a job with the interrupts off.
+  /// Runs a job with the interrupts off and core 1 waiting in RAM. On core 1
+  /// it does nothing: core 0 cannot be made to wait.
   inline void run_flash_job(flash_job job) {
+    if (get_reg<"cpuid">(mcu::sio) != 0) {
+      return;
+    }
     job.connect  = rom_function<void()>('I', 'F');
     job.exit_xip = rom_function<void()>('E', 'X');
     job.erase    = rom_function<void(std::uint32_t, std::size_t, std::uint32_t,
@@ -73,9 +78,12 @@ namespace detail {
     for (std::size_t i = 0; i < job.xip_setup.size(); ++i) {
       job.xip_setup[i] = setup[i];
     }
+    // Parked first: core 1 cannot come if it waits for this critical section.
+    park_core1();
     conc::call_in_critical_section([&] {
       erworks_flash_run(&job);
     });
+    core1_park.wanted = 0;
   }
 } // namespace detail
 

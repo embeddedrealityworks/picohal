@@ -21,8 +21,8 @@ namespace erworks::hal {
 
 /// The platform's cib component: applies the clock tree from the cross file
 /// in cib::EarlyRuntimeInit.
-/// shortcut: everything runs on core 0; core 1 stays asleep in the boot ROM.
-/// The critical sections and atomics (pico/common) need a spinlock first.
+/// Everything runs on core 0, unless hal::core1 (<hal/platform/multicore.hpp>)
+/// starts the other one.
 struct system {
   /// The action that applies the clock tree; other components order after it.
   constexpr static auto clock_tree = flow::action<"hal_clock_tree">([] {

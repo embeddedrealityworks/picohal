@@ -6,6 +6,8 @@
 
 #include <fmt/base.h>
 
+#include <pico/common/concurrency.hpp>
+
 // Linker-provided symbols
 
 // NOLINTBEGIN:(*-identifier-naming)
@@ -45,12 +47,13 @@ extern "C" void _systick() __attribute__((weak, alias("_default")));
 // manager: hal::interrupts in <hal/platform/interrupt.hpp>.
 
 extern "C" void _reset() {
-#if defined(__ARM_FP)
-  // The FPU is off after reset, and its first instruction would fault.
-  // CPACR: full access to CP10 and CP11.
-  *reinterpret_cast<std::uint32_t volatile *>(0xE000'ED88U) |= 0xFU << 20U;
-  asm volatile("dsb\n isb" ::: "memory");
-#endif
+  erworks::pico::init_core();
+  // A reset of the core alone leaves the spinlocks as they were.
+  for (unsigned i = 0; i < 32; ++i) {
+    if ((erworks::pico::usable_spinlocks >> i & 1U) != 0) {
+      *reinterpret_cast<std::uint32_t volatile *>(0xD000'0100U + 4 * i) = 0;
+    }
+  }
   // VTOR: this image's vector table, however it was started.
   *reinterpret_cast<std::uint32_t volatile *>(0xE000'ED08U) =
     static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&_sisr_vector));

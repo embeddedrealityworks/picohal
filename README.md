@@ -30,21 +30,35 @@ calls `init()`.
 | `hal::pin<N>` (`gpio.hpp`) | `gpio_input_driver`, `gpio_output_driver` | `output()`, `input()`, `alternate(hal::Function::uart)`, `analog()` |
 | `hal::pin_irq<Pin, Edge>` (`exti.hpp`) | `pin_interrupt` | polled, or calls `hal::gpio_changed` |
 | `hal::uart<G, C>` (`uart.hpp`) | `serial_driver` | needs `hal::clock`; received bytes go to `hal::serial_received` |
-| `hal::spi_controller<G, C>` (`spi.hpp`) | `spi_driver` | most significant bit first only |
+| `hal::spi_controller<G, C, TxDma>` (`spi.hpp`) | `spi_driver` | most significant bit first only; writes by DMA with a `hal::dma` channel |
+| `hal::spi_target<G, Handler, RxDma, Mode>` (`spi.hpp`) | | needs a DMA channel; chip select may stay low between bytes in modes 1 and 3 only |
 | `hal::i2c_controller<G, C>` (`i2c.hpp`) | `i2c_driver` | up to 1 MHz; `probe()` reads a byte |
+| `hal::i2c_target<G, Address, Handler, N>` (`i2c.hpp`) | | one 7-bit address |
+| `hal::dma<G, N>` (`dma.hpp`) | | `copy()`, or a driver's parameter |
+| `hal::usb<G>` (`usb.hpp`) | `usb_controller` | full-speed device, polled; run the middleware `usb` stack on it |
+| `hal::rtc<G>` (`rtc.hpp`) | `real_time_clock` | `mcu::rtc` on RP2040, starts over at every reset; `mcu::powman` on RP2350 |
 | `hal::adc<G, C>`, `hal::internal_sensors<Adc>` (`adc.hpp`) | `adc_device`, `temperature_sensor` | 12 bits |
 | `hal::pwm<Slice, C>`, `hal::periodic<G, Rate>` (`timer.hpp`) | `pwm_output`, `periodic_timer` | `hal::pwm_slice(pin)`, `hal::pwm_channel(pin)` |
 | `hal::iwdg<G, C>`, `hal::reset_cause()` (`watchdog.hpp`) | `watchdog` | up to 8.3 s (RP2040) or 16.7 s |
 | `hal::flash<>` (`flash.hpp`) | `flash_memory` | interrupts are off during an erase or a program |
 | `hal::rng<G>` (`rng.hpp`) | `random_source` | `mcu::trng` on RP2350; `mcu::rosc` on RP2040, not for keys |
+| `hal::core1<StackBytes>`, `hal::core_fifo`, `hal::spinlocks` (`multicore.hpp`) | `hardware_semaphore` (`spinlocks`) | see below |
 | `hal::chip` (`chip.hpp`) | `chip_info` | unique id, reset, the USB boot drive |
 
 There is no timeout in the bus drivers: compose one with `hal::timeout_after`; a
 stopped operation leaves the buffers alone.
 
-Not there yet: USB, DMA, PIO, the second core, I2C and SPI targets, the RTC.
-Core 1 stays in the boot ROM; critical sections and atomics mask the interrupts
-of one core only.
+Not there yet: USB host, PIO, HSTX, and DMA for the other drivers.
+
+## The second core
+
+Core 1 stays in the boot ROM until `hal::core1<>::start(entry)`. List that
+component and its `irq` in `hal::interrupts`: with it core 0 parks core 1 in RAM
+while it erases or programs the flash. Critical sections and atomics hold between
+the cores; words go through `hal::core_fifo`.
+
+The drivers, their interrupts and the async timers run on core 0. Core 1 hands
+work to it, and may use `hal::clock::now()` and `delay()` and the pins itself.
 
 ## Chip, board and clocks
 

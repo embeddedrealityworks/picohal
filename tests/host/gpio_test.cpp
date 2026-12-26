@@ -4,37 +4,11 @@
 #include <hal/platform/timer.hpp>
 
 #include "chip.hpp"
+#include "vectors.hpp"
 
 #include <cib/cib.hpp>
 
 using namespace hal::units;
-
-// The vector table names them; startup.cpp has them on the chip.
-extern "C" {
-std::uint32_t _estack;
-
-void _reset() {}
-
-void _default() {}
-
-void _nmi() {}
-
-void _hardfault() {}
-
-void _memmanage() {}
-
-void _busfault() {}
-
-void _usagefault() {}
-
-void _svcall() {}
-
-void _debugmon() {}
-
-void _pendsv() {}
-
-void _systick() {}
-}
 
 namespace {
 constexpr hal::pin<13> button{};

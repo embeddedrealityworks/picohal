@@ -25,6 +25,8 @@
 #include <stdx/ct_string.hpp>
 
 #include <algorithm>
+#include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -225,6 +227,124 @@ private:
   static void end(result<> r) {
     detail::set_reg<"ic_intr_mask">(G, 0U);
     detail::finish<trigger>(r);
+  }
+};
+
+/// What an I2C target does with the controller's transfers, in the bus
+/// interrupt: `received(bytes)` once a write ends (STOP or a repeated START);
+/// `requested()` gives each byte the controller reads.
+/// @tparam H the handler type.
+template <typename H>
+concept i2c_target_handler = requires(std::span<std::uint8_t const> rx) {
+  { H::received(rx) } -> std::same_as<void>;
+  { H::requested() } -> std::same_as<std::uint8_t>;
+};
+
+/// The chip as an I2C target: answers at its own address, and holds SCL low
+/// until the Handler has given a byte or taken those received. Pins as for the
+/// controller. A cib component: list it, and its irq in hal::interrupts.
+/// shortcut: one 7-bit address, no general call, and writes up to N bytes (the
+/// rest is dropped).
+/// @tparam G the instance.
+/// @tparam Address its 7-bit address.
+/// @tparam Handler a hal::i2c_target_handler.
+/// @tparam N the longest write kept.
+template <auto               G,
+          std::uint8_t       Address,
+          i2c_target_handler Handler,
+          std::size_t        N = 32>
+struct i2c_target {
+  static_assert(Address >= 0x08 and Address <= 0x77,
+                "hal: not a 7-bit target address");
+
+  /// Out of reset, target mode, the address, the interrupts.
+  static void init() {
+    restart<G>();
+    size = 0;
+    detail::set_reg<"ic_enable">(G, 0U);
+    // RX_FIFO_FULL_HLD_CTRL (stretch when full), STOP_DET_IFADDRESSED, SPEED
+    // fast; MASTER_MODE and SLAVE_DISABLE 0.
+    detail::set_reg<"ic_con">(G, 1U << 9U | 1U << 7U | 2U << 1U);
+    detail::set_reg<"ic_sar">(G, Address);
+    detail::set_reg<"ic_rx_tl">(G, 0U);
+    // SDA changes 300 ns after SCL falls, as the controller's.
+    detail::set_reg<"ic_sda_hold">(G, clocks::sys_hz / 1000 * 3 / 10000 + 1);
+    detail::set_reg<"ic_intr_mask">(G, rx_full | read_request | tx_abort |
+                                         stopped);
+    detail::set_reg<"ic_enable">(G, 1U);
+  }
+
+  /// The interrupt: received bytes in, an answer out, and what a STOP ends.
+  static void on_irq() {
+    auto const status = detail::get_reg<"ic_intr_stat">(G);
+    if ((status & stopped) != 0) {
+      static_cast<void>(detail::get_reg<"ic_clr_stop_det">(G));
+    }
+    while ((detail::get_reg<"ic_status">(G) & 1U << 3U) != 0) { // RFNE
+      auto const in = detail::get_reg<"ic_data_cmd">(G);
+      if ((in & 1U << 11U) != 0) { // FIRST_DATA_BYTE: of another write
+        deliver();
+      }
+      if (size < N) {
+        bytes[size++] = static_cast<std::uint8_t>(in);
+      }
+    }
+    if ((status & tx_abort) != 0) {
+      // An answer the controller did not take: flushed.
+      static_cast<void>(detail::get_reg<"ic_clr_tx_abrt">(G));
+    }
+    if ((status & read_request) != 0) {
+      deliver(); // a write before a repeated START
+      static_cast<void>(detail::get_reg<"ic_clr_rd_req">(G));
+      detail::set_reg<"ic_data_cmd">(G, Handler::requested());
+    } else if ((status & stopped) != 0 and
+               (detail::get_reg<"ic_status">(G) & 1U << 6U) == 0) {
+      // SLV_ACTIVITY 0. Else the next transfer has begun, and some of its bytes
+      // may be here: it ends this one.
+      deliver();
+    }
+  }
+
+  static constexpr auto name =
+    decltype(G)::name; ///< The instance name, e.g. "i2c0".
+
+  /// The interrupt's flow. Unlogged: a named flow logs start, steps and end on
+  /// every run.
+  struct irq_flow :
+    flow::service<stdx::ct_string{"hal_"} + name, flow::log_policies::none> {};
+
+  /// The I2C interrupt, for hal::interrupts.
+  using irq = interrupt::irq<name,
+                             device_irq<name + stdx::ct_string{"_irq"}>,
+                             nvic::middle,
+                             interrupt::no_field_t,
+                             interrupt::policies<>,
+                             irq_flow>;
+
+  /// irq_flow's step.
+  static constexpr auto irq_step =
+    flow::action<stdx::ct_string{"hal_"} + name + stdx::ct_string{"_target"}>(
+      [] {
+        detail::on_irq_of<i2c_target>();
+      });
+
+  /// Its cib configuration: the flow and its step.
+  constexpr static auto config =
+    cib::config(cib::exports<irq_flow>, cib::extend<irq_flow>(*irq_step));
+
+private:
+  // IC_INTR_STAT, IC_INTR_MASK
+  static constexpr std::uint32_t rx_full = 1U << 2U, read_request = 1U << 5U,
+                                 tx_abort = 1U << 6U, stopped = 1U << 9U;
+
+  static inline std::array<std::uint8_t, N> bytes{};
+  static inline std::size_t                 size{};
+
+  static void deliver() {
+    if (size != 0) {
+      Handler::received(std::span{bytes}.first(size));
+      size = 0;
+    }
   }
 };
 

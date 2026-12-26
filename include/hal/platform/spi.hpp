@@ -15,6 +15,7 @@
 #include <hal/platform/clocks.hpp>
 #include <hal/platform/detail/finish_on.hpp>
 #include <hal/platform/detail/regs.hpp>
+#include <hal/platform/dma.hpp>
 #include <hal/platform/interrupt.hpp>
 #include <hal/platform/resets.hpp>
 #include <hal/spi.hpp>
@@ -63,8 +64,13 @@ namespace detail {
 /// An SPI controller: a hal::spi_driver.
 /// @tparam G the instance (`mcu::spi0`...).
 /// @tparam C speed, mode, bit order.
-template <auto G, spi_config C = spi_config{}>
+/// @tparam TxDma a hal::dma channel for writes without a read, or no_dma: then
+/// list its dma_irq in hal::interrupts too.
+template <auto G, spi_config C = spi_config{}, typename TxDma = no_dma>
 struct spi_controller : spi {
+  static constexpr bool dma =
+    not std::is_same_v<TxDma, no_dma>; ///< Writes go by DMA.
+
   static_assert(C.bit_order == BitOrder::msb_first,
                 "hal: this SPI sends the most significant bit first only");
 
@@ -83,6 +89,9 @@ struct spi_controller : spi {
     detail::set_reg<"sspcr0">(G, dividers.scr << 8U | (mode & 1U) << 7U |
                                    (mode >> 1U) << 6U | 7U);
     detail::set_reg<"sspcr1">(G, 1U << 1U); // SSE
+    if constexpr (dma) {
+      TxDma::init();
+    }
   }
 
   static constexpr auto name =
@@ -101,6 +110,9 @@ struct spi_controller : spi {
         begin(tx, rx);
       },
       [] {
+        if constexpr (dma) {
+          TxDma::stop();
+        }
         init(); // empties the FIFOs
       });
   }
@@ -131,6 +143,26 @@ struct spi_controller : spi {
     }
   }
 
+  /// The DMA channel's interrupt: all is in the FIFO.
+  static void on_dma_irq() {
+    if constexpr (dma) {
+      auto const r = TxDma::finished();
+      if (not r) {
+        return;
+      }
+      detail::set_reg<"sspdmacr">(G, 0U);
+      // shortcut: waits here for the FIFO's last 8 bytes, 64 us at 1 MHz; poll
+      // from hal::clock instead if a slow bus holds up other interrupts.
+      while ((status() & busy) != 0) {}
+      // What came in meanwhile, as much as fitted.
+      while ((status() & rx_not_empty) != 0) {
+        static_cast<void>(detail::get_reg<"sspdr">(G));
+      }
+      detail::set_reg<"sspicr">(G, 0b11U); // RTIC, RORIC
+      detail::finish<trigger>(*r);
+    }
+  }
+
   /// The interrupt's flow. Unlogged: a named flow logs start, steps and end on
   /// every run.
   struct irq_flow :
@@ -151,8 +183,19 @@ struct spi_controller : spi {
     });
 
   /// Its cib configuration: the flow and its step.
-  constexpr static auto config =
-    cib::config(cib::exports<irq_flow>, cib::extend<irq_flow>(*irq_step));
+  constexpr static auto config = [] {
+    constexpr auto own =
+      cib::config(cib::exports<irq_flow>, cib::extend<irq_flow>(*irq_step));
+    if constexpr (dma) {
+      return cib::config(own,
+                         detail::dma_interrupt<spi_controller, name>::config);
+    } else {
+      return own;
+    }
+  }();
+
+  /// The TxDma channel's interrupt, for hal::interrupts.
+  using dma_irq = typename detail::dma_interrupt<spi_controller, name>::irq;
 
 private:
   static inline std::span<std::byte const> pending_tx{};
@@ -174,6 +217,15 @@ private:
       detail::finish<trigger>({});
       return;
     }
+    if constexpr (dma) {
+      if (rx.empty()) {
+        detail::set_reg<"sspdmacr">(G, 1U << 1U); // TXDMAE
+        TxDma::template start<1>(
+          detail::spi_tx_request<G>, {detail::reg_address<"sspdr">(G), false},
+          detail::dma_memory(tx.data()), static_cast<std::uint32_t>(tx.size()));
+        return;
+      }
+    }
     fill();
     detail::set_reg<"sspimsc">(G, 0b110U); // RXIM, RTIM
   }
@@ -189,6 +241,76 @@ private:
       detail::set_reg<"sspdr">(G, std::to_integer<std::uint32_t>(out));
       --to_send;
     }
+  }
+};
+
+/// What an SPI target does: `exchange(in)`, for each byte received, in the bus
+/// interrupt, returns the byte to send next.
+/// @tparam H the handler type.
+template <typename H>
+concept spi_target_handler = requires(std::uint8_t in) {
+  { H::exchange(in) } -> std::same_as<std::uint8_t>;
+};
+
+/// The chip as an SPI target: another controller gives SCK (at most clk_peri /
+/// 12) and chip select. Handler::exchange() for each byte; what it returns goes
+/// out in the next one (0xFF before the first). All four pins are
+/// alternate(hal::Function::spi); TX is this side's output. A cib component:
+/// list it, and its dma_irq in hal::interrupts.
+///
+/// The FIFO's own interrupts wait for four bytes, so a DMA channel takes each
+/// byte and interrupts for it.
+/// shortcut: one byte of latency and no frame boundaries (chip select edges);
+/// watch that pin with a hal::pin_irq when a protocol needs them.
+/// @tparam G the instance.
+/// @tparam Handler a hal::spi_target_handler.
+/// @tparam RxDma a hal::dma channel.
+/// @tparam Mode clock polarity and phase. In modes 0 and 2 this hardware needs
+/// chip select high between any two bytes; with 1 and 3 it may stay low.
+template <auto G, spi_target_handler Handler, typename RxDma, SpiMode Mode>
+struct spi_target {
+  /// Out of reset, target mode, 8 bits, the first byte out.
+  static void init() {
+    restart<G>();
+    RxDma::init();
+    auto const mode = std::uint32_t{stdx::to_underlying(Mode)};
+    detail::set_reg<"sspcpsr">(G, 2U);
+    detail::set_reg<"sspcr0">(G, (mode & 1U) << 7U | (mode >> 1U) << 6U | 7U);
+    detail::set_reg<"sspcr1">(G, 1U << 2U); // MS
+    detail::set_reg<"sspdmacr">(G, 1U);     // RXDMAE
+    detail::set_reg<"sspdr">(G, 0xFFU);
+    next();
+    detail::set_reg<"sspcr1">(G, 1U << 2U | 1U << 1U); // MS, SSE
+  }
+
+  static constexpr auto name =
+    decltype(G)::name; ///< The instance name, e.g. "spi0".
+
+  /// A byte came: the handler's answer goes out.
+  static void on_dma_irq() {
+    if (not RxDma::finished()) {
+      return;
+    }
+    auto const in = received;
+    next();
+    detail::set_reg<"sspdr">(G, Handler::exchange(in));
+  }
+
+  /// The channel's interrupt, for hal::interrupts.
+  using dma_irq = typename detail::dma_interrupt<spi_target, name>::irq;
+
+  /// Its cib configuration.
+  constexpr static auto config = [] {
+    return detail::dma_interrupt<spi_target, name>::config;
+  }();
+
+private:
+  static inline std::uint8_t volatile received{};
+
+  static void next() {
+    RxDma::template start<1>(detail::spi_tx_request<G> + 1,
+                             detail::dma_memory(&received),
+                             {detail::reg_address<"sspdr">(G), false}, 1);
   }
 };
 

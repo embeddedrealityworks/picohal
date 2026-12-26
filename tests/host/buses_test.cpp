@@ -5,6 +5,7 @@
 
 #include "chip.hpp"
 #include "run.hpp"
+#include "vectors.hpp"
 
 #include <cib/cib.hpp>
 
@@ -16,32 +17,6 @@
 #include <vector>
 
 using namespace hal::units;
-
-extern "C" {
-std::uint32_t _estack;
-
-void _reset() {}
-
-void _default() {}
-
-void _nmi() {}
-
-void _hardfault() {}
-
-void _memmanage() {}
-
-void _busfault() {}
-
-void _usagefault() {}
-
-void _svcall() {}
-
-void _debugmon() {}
-
-void _pendsv() {}
-
-void _systick() {}
-}
 
 namespace {
 using bytes = std::vector<std::byte>;

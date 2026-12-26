@@ -17,9 +17,8 @@ namespace erworks::pico {
 /// @{
 
 /// Armv6-M has no exclusive loads/stores, so clang turns every atomic into an
-/// __atomic_* libcall that nothing provides.
-/// shortcut: masking IRQs keeps out this core only; take a SIO spinlock too
-/// once core 1 runs code that shares atomics.
+/// __atomic_* libcall that nothing provides. These use critical sections, so
+/// they hold between the cores too.
 struct atomic_policy {
   template <typename T>
   static auto load(T const &t, std::memory_order = std::memory_order_seq_cst)

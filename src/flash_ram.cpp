@@ -37,6 +37,15 @@ constexpr std::uint32_t pads   = (rp2040 ? 0x4002'0000U : 0x4004'0000U) + 4;
 }
 } // namespace
 
+extern "C" [[gnu::section(".ram_code"), gnu::noinline]] void erworks_park() {
+  using erworks::hal::detail::core1_park;
+  asm volatile("cpsid i" ::: "memory");
+  core1_park.parked = 1;
+  while (core1_park.wanted != 0) {}
+  core1_park.parked = 0;
+  asm volatile("cpsie i" ::: "memory");
+}
+
 extern "C" [[gnu::section(".ram_code"), gnu::noinline]] void
   erworks_flash_run(erworks::hal::detail::flash_job const *job) {
   std::uint32_t saved[6];
