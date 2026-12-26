@@ -30,6 +30,7 @@ calls `init()`.
 | `hal::pin<N>` (`gpio.hpp`) | `gpio_input_driver`, `gpio_output_driver` | `output()`, `input()`, `alternate(hal::Function::uart)`, `analog()` |
 | `hal::pin_irq<Pin, Edge>` (`exti.hpp`) | `pin_interrupt` | polled, or calls `hal::gpio_changed` |
 | `hal::uart<G, C, TxDma>` (`uart.hpp`) | `serial_driver` | needs `hal::clock`; received bytes go to `hal::serial_received`; writes by DMA with a `hal::dma` channel |
+| `hal::pio_uart<G, C>` (`pio_uart.hpp`) | `serial_driver` | more UARTs, on any two pins: two state machines and 13 instructions of a PIO; 1200 baud to `clk_sys` / 8; `init()` says if there was room |
 | `hal::spi_controller<G, C, TxDma>` (`spi.hpp`) | `spi_driver` | most significant bit first only; writes by DMA with a `hal::dma` channel |
 | `hal::spi_target<G, Handler, RxDma, Mode>` (`spi.hpp`) | | needs a DMA channel; chip select may stay low between bytes in modes 1 and 3 only |
 | `hal::i2c_controller<G, C, CommandDma, ReadDma>` (`i2c.hpp`) | `i2c_driver` | up to 1 MHz; `probe()` reads a byte; more than 16 bytes by DMA with two channels |
@@ -41,7 +42,7 @@ calls `init()`.
 | `hal::dvi<G, Timing, Data, Control>` (`hstx.hpp`) | `framebuffer_display` | RP2350 only; DVI from a frame buffer of half the size, by two DMA channels; 640x480 needs `pico_sys_hz = 126000000` |
 | `hal::adc_scan<G, C, Handler, Dma>` (`adc.hpp`) | `adc_stream` | continuous conversions, 733 to 500000 a second |
 | `hal::adc<G, C>`, `hal::internal_sensors<Adc>` (`adc.hpp`) | `adc_device`, `temperature_sensor` | 12 bits |
-| `hal::capture<G, Sm, Pin>` (`timer.hpp`) | `pulse_capture` | a PIO state machine measures the next period and high time |
+| `hal::capture<G, Sm, Pin>` (`timer.hpp`) | `pulse_capture` | a PIO state machine measures the next period and high time; 12 instructions |
 | `hal::pwm<Slice, C>`, `hal::periodic<G, Rate>` (`timer.hpp`) | `pwm_output`, `periodic_timer` | `hal::pwm_slice(pin)`, `hal::pwm_channel(pin)` |
 | `hal::iwdg<G, C>`, `hal::reset_cause()` (`watchdog.hpp`) | `watchdog` | up to 8.3 s (RP2040) or 16.7 s |
 | `hal::flash<>` (`flash.hpp`) | `flash_memory` | interrupts are off during an erase or a program |
@@ -52,7 +53,11 @@ calls `init()`.
 There is no timeout in the bus drivers: compose one with `hal::timeout_after`; a
 stopped operation leaves the buffers alone.
 
-Not there yet: PIO beyond `hal::capture`, HSTX for anything but DVI, USB hubs, and DMA for received
+PIO drivers on one PIO share its 32 instructions: `init()` puts each program where
+there is room, and equal ones in once (`hal::pio<G>::load()`, for drivers of your
+own). Give each state machine to one driver.
+
+Not there yet: HSTX for anything but DVI, USB hubs, and DMA for received
 UART bytes.
 
 ## The second core

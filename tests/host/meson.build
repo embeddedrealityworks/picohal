@@ -3,7 +3,7 @@
 if add_languages('cpp', native: true, required: false)
   ut_dep = subproject('ut').get_variable('boostut_dep')
   names = [
-    'analog', 'buses', 'capture', 'clocks', 'dma', 'gpio', 'multicore', 'rtc', 'usb',
+    'analog', 'buses', 'capture', 'clocks', 'dma', 'gpio', 'multicore', 'pio', 'rtc', 'usb',
     'usb_host',
   ]
   if chip == 'rp2350'

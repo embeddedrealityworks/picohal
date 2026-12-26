@@ -20,6 +20,7 @@
 /// @endcode
 #include <hal/platform/clocks.hpp>
 #include <hal/platform/detail/regs.hpp>
+#include <hal/platform/pio.hpp>
 #include <hal/platform/resets.hpp>
 #include <hal/platform/time.hpp>
 #include <hal/timer.hpp>
@@ -30,6 +31,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 namespace erworks::hal {
@@ -138,26 +140,10 @@ private:
   }
 };
 
-/// Period and high time of a signal on a pin: a hal::pulse_capture. A PIO state
-/// machine measures one whole period for each read(), to two cycles of clk_sys
-/// whatever the cores do meanwhile. The pin needs only its input on: an output
-/// of this chip, PWM for one, can be measured on its own pin.
-///
-/// shortcut: its program takes the first 12 of the PIO's 32 instructions, the
-/// same for all captures on it; share the memory out once there are other PIO
-/// drivers.
-/// @tparam G the PIO (`mcu::pio0`...).
-/// @tparam Sm its state machine, 0 to 3, for this capture only.
-/// @tparam Pin the GPIO, 0 to 31.
-template <auto G, unsigned Sm, unsigned Pin>
-struct capture {
-  static_assert(Sm < 4, "hal: a PIO has state machines 0 to 3");
-  static_assert(Pin < mcu::config::pins and Pin < 32,
-                "hal: capture on GPIO0 to 31");
-
-  /// @cond INTERNAL
-  // From a low level on; X counts down from ~0, once every two cycles.
-  static constexpr std::array<std::uint16_t, 12> program{
+namespace detail {
+  // The same one for every hal::capture. From a low level on; X counts down
+  // from ~0, once every two cycles.
+  inline constexpr std::array<std::uint16_t, 12> capture_program{
     0x2020, //  0 wait 0 pin 0
     0x20A0, //  1 wait 1 pin 0
     0xA02B, //  2 mov x, ~null
@@ -171,59 +157,68 @@ struct capture {
     0xA0C1, // 10 mov isr, x
     0x8020, // 11 push block
   };
-  /// @endcond
+} // namespace detail
 
-  /// The program into the PIO, the state machine set up but off.
+/// Period and high time of a signal on a pin: a hal::pulse_capture. A PIO state
+/// machine measures one whole period for each read(), to two cycles of clk_sys
+/// whatever the cores do meanwhile. The pin needs only its input on: an output
+/// of this chip, PWM for one, can be measured on its own pin.
+/// Its program takes 12 of the PIO's 32 instructions (hal::pio), the same ones
+/// for all captures on it.
+/// @tparam G the PIO (`mcu::pio0`...).
+/// @tparam Sm its state machine, 0 to 3, for this capture only.
+/// @tparam Pin the GPIO, 0 to 31.
+template <auto G, unsigned Sm, unsigned Pin>
+struct capture {
+  static_assert(Pin < mcu::config::pins and Pin < 32,
+                "hal: capture on GPIO0 to 31");
+
+  /// The program into the PIO, the state machine set up but off. When the PIO
+  /// has no room for the program, read() fails.
   static void init() {
-    enable<G>(); // the other state machines may be running
-    detail::clear_bits<"ctrl">(G, on);
-    [&]<std::size_t... I>(std::index_sequence<I...>) {
-      (detail::set_reg<detail::indexed<"instr_mem", I>>(G, program[I]), ...);
-    }(std::make_index_sequence<program.size()>{});
-    set<"_clkdiv">(1U << 16U);
-    // JMP_PIN, WRAP_TOP, WRAP_BOTTOM 0
-    set<"_execctrl">(Pin << 24U | static_cast<std::uint32_t>(program.size() - 1)
-                                    << 12U);
-    set<"_shiftctrl">(0U);
-    set<"_pinctrl">(Pin << 15U); // IN_BASE
+    sm::stop();
+    at.reset();
+    if (auto const a = pio<G>::load(detail::capture_program)) {
+      sm::setup({
+        .execctrl =
+          Pin << 24U | sm::wrap(*a, detail::capture_program.size()), // JMP_PIN
+        .pinctrl = Pin << 15U,                                       // IN_BASE
+      });
+      at = *a;
+    }
   }
 
   /// Measures the next whole period, from rising edge to rising edge: it takes
   /// up to two of them.
   /// @param timeout how long to wait; below 57 s.
-  /// @return the period and the high time, rounded to 1 us; or Error::timeout.
+  /// @return the period and the high time, rounded to 1 us; Error::timeout; or
+  /// Error::denied without an init() that had room for the program.
   static auto read(milliseconds timeout) -> result<pulse> {
-    detail::clear_bits<"ctrl">(G, on);
-    set<"_shiftctrl">(1U << 31U); // FJOIN_RX changed: empties the FIFO
-    set<"_shiftctrl">(0U);
-    detail::set_bits<"ctrl">(G, 1U << (4U + Sm)); // SM_RESTART
-    set<"_instr">(0U);                            // jmp 0
-    detail::set_bits<"ctrl">(G, on);
+    if (not at) {
+      return std::unexpected(Error::denied);
+    }
+    sm::start(*at);
 
     auto const                   expired = clock{}.deadline(timeout);
     std::array<std::uint32_t, 2> counts{}; // high; high and low
     for (auto &n : counts) {
-      while ((detail::get_reg<"fstat">(G) & 1U << (8U + Sm)) != 0) { // RXEMPTY
+      while (sm::rx_empty()) {
         if (expired()) {
-          detail::clear_bits<"ctrl">(G, on);
+          sm::stop();
           return std::unexpected(Error::timeout);
         }
       }
-      n = ~detail::get_reg<detail::indexed<"rxf", Sm>>(G);
+      n = ~sm::pull();
     }
-    detail::clear_bits<"ctrl">(G, on);
+    sm::stop();
     // The cycles outside of the loops.
     return pulse{.period_us = microseconds(2ULL * counts[1] + 3),
                  .width_us  = microseconds(2ULL * counts[0] + 1)};
   }
 
 private:
-  static constexpr std::uint32_t on = 1U << Sm; ///< CTRL.SM_ENABLE.
-
-  template <stdx::ct_string R>
-  static void set(std::uint32_t v) {
-    detail::set_reg<detail::indexed<"sm", Sm> + R>(G, v);
-  }
+  using sm = detail::state_machine<G, Sm>;
+  static inline std::optional<std::uint8_t> at{}; ///< Where the program is.
 
   static constexpr auto microseconds(std::uint64_t cycles) -> std::uint32_t {
     return static_cast<std::uint32_t>(

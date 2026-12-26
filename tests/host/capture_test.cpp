@@ -3,6 +3,7 @@
 #include <hal/platform/timer.hpp>
 
 #include "chip.hpp"
+#include "pio_memory.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -24,15 +25,10 @@ struct wave {
 
 std::deque<std::uint32_t> fifo;
 
-template <std::size_t... I>
-auto memory(std::index_sequence<I...>) -> std::array<std::uint32_t, 32> {
-  return {reg<mcu::pio0, d::indexed<"instr_mem", I>>()...};
-}
-
 // The instructions that the program has, a cycle each, until it has pushed
 // twice or limit is over.
 void state_machine(wave const &w, std::uint64_t limit) {
-  auto const    code = memory(std::make_index_sequence<32>{});
+  auto const    code = memory();
   auto const    exec = reg<mcu::pio0, "sm1_execctrl">();
   std::uint32_t pc   = reg<mcu::pio0, "sm1_instr">() & 0x1FU;
   std::uint32_t x = 0, y = 0, isr = 0;
@@ -89,7 +85,7 @@ void state_machine(wave const &w, std::uint64_t limit) {
 }
 
 void signal(wave w, std::uint64_t limit = 1'000'000'000) {
-  power_on();
+  power_on_loaded();
   fifo = {1, 2, 3}; // from before
   fan::init();
   mock::on_store[at<mcu::pio0, "sm1_shiftctrl">] =
@@ -121,7 +117,7 @@ constexpr std::uint64_t mhz = hal::clocks::sys_hz / 1'000'000;
 
 auto main() -> int {
   "init: the pin, the wrap, the other state machines left alone"_test = [] {
-    power_on();
+    power_on_loaded();
     reg<mcu::pio0, "ctrl">() = 0b1111U;
     fan::init();
     expect(reg<mcu::pio0, "ctrl">() == 0b1101U);

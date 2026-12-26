@@ -10,6 +10,7 @@
 #include <hal/platform/i2c.hpp>
 #include <hal/platform/interrupt.hpp>
 #include <hal/platform/multicore.hpp>
+#include <hal/platform/pio_uart.hpp>
 #include <hal/platform/rng.hpp>
 #include <hal/platform/rtc.hpp>
 #include <hal/platform/spi.hpp>
@@ -49,6 +50,8 @@ using adc    = hal::adc<mcu::adc>;
 using sensor = hal::internal_sensors<adc>;
 using pwm    = hal::pwm<hal::pwm_slice(25)>;
 using fan    = hal::capture<mcu::pio0, 1, 16>;
+using extra =
+  hal::pio_uart<mcu::pio0, {.tx = 8, .rx = 9, .tx_sm = 2, .rx_sm = 3}>;
 using dog    = hal::iwdg<mcu::watchdog>;
 using usb    = hal::usb<mcu::usb>;
 using host   = hal::usb_host<mcu::usb>;
@@ -137,11 +140,13 @@ using rng  = hal::rng<random>;
 constexpr hal::pin<15> button{};
 constexpr hal::pin<17> chip_select{};
 constexpr uart         port{};
+constexpr extra        extra_port{};
 constexpr spi          spi_bus{};
 constexpr i2c          i2c_bus{};
 using press = hal::pin_irq<button, hal::Edge::falling>;
 
 static_assert(hal::serial_driver<uart>);
+static_assert(hal::serial_driver<extra>);
 static_assert(hal::spi_driver<spi>);
 static_assert(hal::i2c_driver<i2c>);
 static_assert(hal::usb_controller<usb>);
@@ -190,6 +195,8 @@ struct app {
 
     uart::init();
     start(port.write("hi"));
+    static_cast<void>(extra::init());
+    start(extra_port.write("hi"));
     spi::init();
     start(hal::with_chip_select(chip_select, spi_bus.transfer(buffer, buffer)));
     i2c::init();
@@ -287,6 +294,7 @@ struct probe {
     cib::components<hal::system,
                     hal::clock,
                     uart,
+                    extra,
                     spi,
                     i2c,
                     press,
@@ -301,6 +309,7 @@ struct probe {
                     hal::interrupts<hal::clock::irq,
                                     hal::clock::timer_irq,
                                     uart::irq,
+                                    extra::irq,
                                     spi::irq,
                                     i2c::irq,
                                     press::irq,
