@@ -29,14 +29,17 @@ calls `init()`.
 |---|---|---|
 | `hal::pin<N>` (`gpio.hpp`) | `gpio_input_driver`, `gpio_output_driver` | `output()`, `input()`, `alternate(hal::Function::uart)`, `analog()` |
 | `hal::pin_irq<Pin, Edge>` (`exti.hpp`) | `pin_interrupt` | polled, or calls `hal::gpio_changed` |
-| `hal::uart<G, C>` (`uart.hpp`) | `serial_driver` | needs `hal::clock`; received bytes go to `hal::serial_received` |
+| `hal::uart<G, C, TxDma>` (`uart.hpp`) | `serial_driver` | needs `hal::clock`; received bytes go to `hal::serial_received`; writes by DMA with a `hal::dma` channel |
 | `hal::spi_controller<G, C, TxDma>` (`spi.hpp`) | `spi_driver` | most significant bit first only; writes by DMA with a `hal::dma` channel |
 | `hal::spi_target<G, Handler, RxDma, Mode>` (`spi.hpp`) | | needs a DMA channel; chip select may stay low between bytes in modes 1 and 3 only |
-| `hal::i2c_controller<G, C>` (`i2c.hpp`) | `i2c_driver` | up to 1 MHz; `probe()` reads a byte |
+| `hal::i2c_controller<G, C, CommandDma, ReadDma>` (`i2c.hpp`) | `i2c_driver` | up to 1 MHz; `probe()` reads a byte; more than 16 bytes by DMA with two channels |
 | `hal::i2c_target<G, Address, Handler, N>` (`i2c.hpp`) | | one 7-bit address |
 | `hal::dma<G, N>` (`dma.hpp`) | | `copy()`, or a driver's parameter |
 | `hal::usb<G>` (`usb.hpp`) | `usb_controller` | full-speed device, polled; run the middleware `usb` stack on it |
 | `hal::rtc<G>` (`rtc.hpp`) | `real_time_clock` | `mcu::rtc` on RP2040, starts over at every reset; `mcu::powman` on RP2350 |
+| `hal::usb_host<G>` (`usb_host.hpp`) | `usb_host_controller` | one low- or full-speed device, no hub; the calls wait |
+| `hal::dvi<G, Timing, Data, Control>` (`hstx.hpp`) | `framebuffer_display` | RP2350 only; DVI from a frame buffer of half the size, by two DMA channels; 640x480 needs `pico_sys_hz = 126000000` |
+| `hal::adc_scan<G, C, Handler, Dma>` (`adc.hpp`) | `adc_stream` | continuous conversions, 733 to 500000 a second |
 | `hal::adc<G, C>`, `hal::internal_sensors<Adc>` (`adc.hpp`) | `adc_device`, `temperature_sensor` | 12 bits |
 | `hal::pwm<Slice, C>`, `hal::periodic<G, Rate>` (`timer.hpp`) | `pwm_output`, `periodic_timer` | `hal::pwm_slice(pin)`, `hal::pwm_channel(pin)` |
 | `hal::iwdg<G, C>`, `hal::reset_cause()` (`watchdog.hpp`) | `watchdog` | up to 8.3 s (RP2040) or 16.7 s |
@@ -48,7 +51,8 @@ calls `init()`.
 There is no timeout in the bus drivers: compose one with `hal::timeout_after`; a
 stopped operation leaves the buffers alone.
 
-Not there yet: USB host, PIO, HSTX, and DMA for the other drivers.
+Not there yet: PIO, HSTX for anything but DVI, USB hubs, and DMA for received
+UART bytes.
 
 ## The second core
 

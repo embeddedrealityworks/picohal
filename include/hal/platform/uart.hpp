@@ -19,10 +19,18 @@
 ///   })
 /// @endcode
 /// Received bytes come in groups: at every fourth one, and when the line has
-/// been idle for 32 bit times.
+/// been idle for 32 bit times. With a hal::dma channel, writes take one
+/// interrupt each instead of one for every 28 bytes:
+/// @code
+/// using console = hal::uart<mcu::uart0, {}, hal::dma<mcu::dma, 0>>;
+/// // hal::interrupts<..., console::irq, console::dma_irq>
+/// @endcode
+/// shortcut: received bytes always go through the interrupt; the UART cannot
+/// tell of an idle line when DMA empties its FIFO.
 #include <hal/platform/clocks.hpp>
 #include <hal/platform/detail/finish_on.hpp>
 #include <hal/platform/detail/regs.hpp>
+#include <hal/platform/dma.hpp>
 #include <hal/platform/interrupt.hpp>
 #include <hal/platform/resets.hpp>
 #include <hal/platform/time.hpp>
@@ -40,6 +48,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <type_traits>
 
 namespace erworks::hal {
 /// @addtogroup uart
@@ -48,8 +57,12 @@ namespace erworks::hal {
 /// A UART port: a hal::serial_driver.
 /// @tparam G the instance (`mcu::uart0`...).
 /// @tparam C baud rate, data bits, parity, stop bits.
-template <auto G, serial_config C = serial_config{}>
+/// @tparam TxDma a hal::dma channel for writes, or no_dma: then list its
+/// dma_irq in hal::interrupts too.
+template <auto G, serial_config C = serial_config{}, typename TxDma = no_dma>
 struct uart : serial {
+  static constexpr bool dma =
+    not std::is_same_v<TxDma, no_dma>;                   ///< Writes go by DMA.
   static constexpr std::uint32_t baud = hz<C.baud>;      ///< Bit rate.
   static constexpr std::uint32_t clk  = clocks::peri_hz; ///< clk_peri.
   static_assert(C.data_bits >= 5 and C.data_bits <= 8,
@@ -83,6 +96,10 @@ struct uart : serial {
     detail::set_reg<"uartifls">(G, 0U);     // at 4 bytes, both ways
     detail::set_reg<"uartimsc">(G, rx | rx_timeout);
     detail::set_reg<"uartcr">(G, 1U << 9U | 1U << 8U | 1U); // RXE, TXE, UARTEN
+    if constexpr (dma) {
+      TxDma::init();
+      detail::set_reg<"uartdmacr">(G, 1U << 1U); // TXDMAE
+    }
   }
 
   static constexpr auto name =
@@ -100,7 +117,11 @@ struct uart : serial {
                begin(data);
              },
              [] {
-               detail::clear_bits<"uartimsc">(G, tx);
+               if constexpr (dma) {
+                 TxDma::stop();
+               } else {
+                 detail::clear_bits<"uartimsc">(G, tx);
+               }
              }) |
            async::seq(poll_until(async::just_result_of([] {
                                    return (flags() & busy) == 0;
@@ -117,6 +138,15 @@ struct uart : serial {
       if (pending.empty()) {
         detail::clear_bits<"uartimsc">(G, tx);
         detail::finish<trigger>({});
+      }
+    }
+  }
+
+  /// The DMA channel's interrupt: all is in the FIFO.
+  static void on_dma_irq() {
+    if constexpr (dma) {
+      if (auto const r = TxDma::finished()) {
+        detail::finish<trigger>(*r);
       }
     }
   }
@@ -142,10 +172,20 @@ struct uart : serial {
 
   /// Its cib configuration: the flow, its step, and the service it calls.
   /// Naming clock's step makes hal::clock a requirement: writes end on it.
-  constexpr static auto config =
-    cib::config(cib::exports<irq_flow, serial_received<uart>>,
-                cib::extend<irq_flow>(*irq_step),
-                cib::extend<cib::EarlyRuntimeInit>(clock::start));
+  constexpr static auto config = [] {
+    constexpr auto own =
+      cib::config(cib::exports<irq_flow, serial_received<uart>>,
+                  cib::extend<irq_flow>(*irq_step),
+                  cib::extend<cib::EarlyRuntimeInit>(clock::start));
+    if constexpr (dma) {
+      return cib::config(own, detail::dma_interrupt<uart, name>::config);
+    } else {
+      return own;
+    }
+  }();
+
+  /// The TxDma channel's interrupt, for hal::interrupts.
+  using dma_irq = typename detail::dma_interrupt<uart, name>::irq;
 
 private:
   static inline std::span<std::byte const> pending{};
@@ -165,6 +205,17 @@ private:
   /// the first bytes go in here; when that is all of them the FIFO may never
   /// have been above it.
   static void begin(std::span<std::byte const> data) {
+    if constexpr (dma) {
+      if (data.empty()) {
+        detail::finish<trigger>({});
+      } else {
+        TxDma::template start<1>(detail::tx_request<G>,
+                                 {detail::reg_address<"uartdr">(G), false},
+                                 detail::dma_memory(data.data()),
+                                 static_cast<std::uint32_t>(data.size()));
+      }
+      return;
+    }
     pending = data;
     fill();
     if (pending.empty()) {

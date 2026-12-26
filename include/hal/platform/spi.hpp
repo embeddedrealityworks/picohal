@@ -221,7 +221,7 @@ private:
       if (rx.empty()) {
         detail::set_reg<"sspdmacr">(G, 1U << 1U); // TXDMAE
         TxDma::template start<1>(
-          detail::spi_tx_request<G>, {detail::reg_address<"sspdr">(G), false},
+          detail::tx_request<G>, {detail::reg_address<"sspdr">(G), false},
           detail::dma_memory(tx.data()), static_cast<std::uint32_t>(tx.size()));
         return;
       }
@@ -308,7 +308,7 @@ private:
   static inline std::uint8_t volatile received{};
 
   static void next() {
-    RxDma::template start<1>(detail::spi_tx_request<G> + 1,
+    RxDma::template start<1>(detail::tx_request<G> + 1,
                              detail::dma_memory(&received),
                              {detail::reg_address<"sspdr">(G), false}, 1);
   }

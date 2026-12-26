@@ -46,12 +46,17 @@ namespace erworks::hal {
 struct no_dma {};
 
 namespace detail {
-  /// The transfer request (DREQ) that an SPI's transmit FIFO gives; its receive
-  /// FIFO's is the next one.
+  /// The transfer request (DREQ) that an SPI's, UART's or I2C's transmit FIFO
+  /// gives; its receive FIFO's is the next one.
   template <auto G>
-  constexpr std::uint32_t spi_tx_request =
-    (clocks::rp2040 ? 16U : 24U) +
-    (std::string_view{decltype(G)::name} == "spi1" ? 2U : 0U);
+  constexpr std::uint32_t tx_request = [] {
+    std::string_view const name{decltype(G)::name};
+    std::uint32_t const    first =
+      name.starts_with("spi")    ? (clocks::rp2040 ? 16 : 24)
+      : name.starts_with("uart") ? (clocks::rp2040 ? 20 : 28)
+                                 : (clocks::rp2040 ? 32 : 44); // I2C
+    return first + (name.ends_with('1') ? 2U : 0U);
+  }();
 
   /// As fast as the bus goes.
   inline constexpr std::uint32_t unpaced = 63;
@@ -98,6 +103,7 @@ namespace detail {
 template <auto G, unsigned N>
 struct dma {
   static_assert(N < (clocks::rp2040 ? 12 : 16), "hal: no such DMA channel");
+  static constexpr unsigned channel = N; ///< Its number.
 
   /// Takes the controller out of reset.
   static void init() {
@@ -133,24 +139,40 @@ struct dma {
                     detail::dma_end from,
                     std::uint32_t   n) {
     static_assert(Size == 1 or Size == 2 or Size == 4);
-    using D           = decltype(G);
-    constexpr auto at = [](std::uint32_t mask, std::uint32_t v) {
-      return v << static_cast<unsigned>(std::countr_zero(mask));
-    };
     std::atomic_signal_fence(std::memory_order_seq_cst); // the buffer's bytes
     detail::set_reg<"intr">(G, bit);
     detail::set_bits<"inte0">(G, bit);
     detail::set_reg<read_addr>(G, from.address);
     detail::set_reg<write_addr>(G, to.address);
     detail::set_reg<count>(G, n);
-    // Chained to itself: to none.
-    detail::set_reg<ctrl>(
-      G,
-      at(detail::field_mask<ctrl, "treq_sel", D>, request) |
-        at(detail::field_mask<ctrl, "chain_to", D>, N) |
-        at(detail::field_mask<ctrl, "incr_write", D>, to.increment ? 1 : 0) |
-        at(detail::field_mask<ctrl, "incr_read", D>, from.increment ? 1 : 0) |
-        at(detail::field_mask<ctrl, "data_size", D>, Size / 2) | 1U);
+    detail::set_reg<ctrl>(G,
+                          control(request, Size, to.increment, from.increment));
+  }
+
+  /// For drivers: the control register's value.
+  /// @param size bytes in an item: 1, 2 or 4.
+  /// @param next the channel it starts when done; itself: none.
+  static constexpr auto control(std::uint32_t request,
+                                std::uint32_t size,
+                                bool          to_increments,
+                                bool          from_increments,
+                                std::uint32_t next = N) -> std::uint32_t {
+    return field<"treq_sel">(request) | field<"chain_to">(next) |
+           field<"incr_write">(to_increments ? 1 : 0) |
+           field<"incr_read">(from_increments ? 1 : 0) |
+           field<"data_size">(size / 2) | 1U;
+  }
+
+  /// For drivers: v in field F of the control register.
+  template <stdx::ct_string F>
+  static constexpr auto field(std::uint32_t v) -> std::uint32_t {
+    return v << static_cast<unsigned>(
+             std::countr_zero(detail::field_mask<ctrl, F, decltype(G)>));
+  }
+
+  /// For drivers: whether a transfer goes on.
+  static auto running() -> bool {
+    return detail::get<ctrl, "busy">(G) != 0;
   }
 
   /// For drivers, in the interrupt: how the transfer ended.
@@ -176,8 +198,7 @@ struct dma {
     detail::clear_bits<"inte0">(G, bit);
     detail::clear_bits<al1_ctrl>(G, 1U); // EN
     detail::set_reg<"chan_abort">(G, bit);
-    while ((detail::get_reg<"chan_abort">(G) & bit) != 0 or
-           detail::get<ctrl, "busy">(G) != 0) {}
+    while ((detail::get_reg<"chan_abort">(G) & bit) != 0 or running()) {}
     detail::set_reg<"intr">(G, bit);
     std::atomic_signal_fence(std::memory_order_seq_cst);
   }

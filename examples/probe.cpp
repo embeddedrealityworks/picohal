@@ -18,7 +18,11 @@
 #include <hal/platform/timer.hpp>
 #include <hal/platform/uart.hpp>
 #include <hal/platform/usb.hpp>
+#include <hal/platform/usb_host.hpp>
 #include <hal/platform/watchdog.hpp>
+#if __has_include(<pico/peripherals/hstx_ctrl.hpp>)
+#include <hal/platform/hstx.hpp>
+#endif
 
 #include <async/just_result_of.hpp>
 #include <async/let_error.hpp>
@@ -37,14 +41,16 @@ namespace {
 namespace hal = erworks::hal;
 using namespace hal::units;
 
-using uart   = hal::uart<mcu::uart0>;
-using spi    = hal::spi_controller<mcu::spi0, {}, hal::dma<mcu::dma, 0>>;
-using i2c    = hal::i2c_controller<mcu::i2c0>;
+using uart = hal::uart<mcu::uart0, {}, hal::dma<mcu::dma, 3>>;
+using spi  = hal::spi_controller<mcu::spi0, {}, hal::dma<mcu::dma, 0>>;
+using i2c  = hal::
+  i2c_controller<mcu::i2c0, {}, hal::dma<mcu::dma, 4>, hal::dma<mcu::dma, 5>>;
 using adc    = hal::adc<mcu::adc>;
 using sensor = hal::internal_sensors<adc>;
 using pwm    = hal::pwm<hal::pwm_slice(25)>;
 using dog    = hal::iwdg<mcu::watchdog>;
 using usb    = hal::usb<mcu::usb>;
+using host   = hal::usb_host<mcu::usb>;
 using copier = hal::dma<mcu::dma, 2>;
 using second = hal::core1<1024>;
 
@@ -63,6 +69,52 @@ struct echo {
 
   static inline std::uint8_t last{};
 };
+
+struct pots {
+  static void consume(std::span<hal::frame<std::uint16_t, 2> const> half) {
+    last = half.back().ch[1];
+  }
+
+  static inline std::uint16_t volatile last{};
+};
+
+using scan = hal::adc_scan<
+  mcu::adc,
+  {
+    .channels = 2, .rate = 1000 * Hz, .order = {0, 1},
+              .frames = 8
+},
+  pots,
+  hal::dma<mcu::dma, 6>>;
+
+#if __has_include(<pico/peripherals/hstx_ctrl.hpp>)
+// 800 x 480 at 60 Hz with the default clk_sys.
+using screen = hal::dvi<mcu::hstx_ctrl,
+                        {.width    = 800,
+                         .height   = 480,
+                         .hsync    = 48,
+                         .hbp      = 112,
+                         .hfp      = 40,
+                         .vsync    = 10,
+                         .vbp      = 7,
+                         .vfp      = 3,
+                         .pixel_hz = 30'000'000},
+                        hal::dma<mcu::dma, 14>,
+                        hal::dma<mcu::dma, 15>>;
+static_assert(hal::framebuffer_display<screen>);
+std::array<hal::rgb565, 400 * 240> picture{};
+#else
+struct screen { // no HSTX
+
+  static void on_dma_irq() {}
+
+  using interrupt              = hal::detail::dma_interrupt<screen, "none">;
+  using irq                    = interrupt::irq;
+  constexpr static auto config = [] {
+    return interrupt::config;
+  }();
+};
+#endif
 
 using spi_target =
   hal::spi_target<mcu::spi1, echo, hal::dma<mcu::dma, 1>, hal::SpiMode::mode1>;
@@ -92,6 +144,8 @@ static_assert(hal::serial_driver<uart>);
 static_assert(hal::spi_driver<spi>);
 static_assert(hal::i2c_driver<i2c>);
 static_assert(hal::usb_controller<usb>);
+static_assert(hal::usb_host_controller<host>);
+static_assert(hal::adc_stream<scan>);
 static_assert(hal::real_time_clock<rtc>);
 static_assert(hal::adc_device<adc>);
 static_assert(hal::temperature_sensor<sensor>);
@@ -171,6 +225,23 @@ struct app {
     usb::set_address(1);
     usb::stall(0, true);
 
+    host::init();
+    sink = host::connected() and host::reset_port(500 * ms).has_value();
+    host::open(0x81, 64);
+    std::array<std::uint8_t, 8> setup{0x80, 6, 0, 1, 0, 0, 8, 0};
+    sink = host::control(0, setup, packet, 10 * ms).has_value();
+    sink = host::transfer(1, 0x81, hal::usb_ep_type::bulk, packet, 10 * ms)
+             .has_value();
+
+    scan::start();
+    sink = scan::running();
+    scan::stop();
+#if __has_include(<pico/peripherals/hstx_ctrl.hpp>)
+    screen::init();
+    screen::show(picture);
+    sink = screen::vsync(20 * ms).has_value();
+#endif
+
     second::start([] {
       while (true) {
         if (auto const word = hal::core_fifo::try_receive()) {
@@ -216,6 +287,8 @@ struct probe {
                     i2c,
                     press,
                     copier,
+                    scan,
+                    screen,
                     spi_target,
                     i2c_target,
                     rtc,
@@ -229,6 +302,10 @@ struct probe {
                                     press::irq,
                                     spi::dma_irq,
                                     copier::irq,
+                                    uart::dma_irq,
+                                    i2c::dma_irq,
+                                    scan::irq,
+                                    screen::irq,
                                     spi_target::dma_irq,
                                     i2c_target::irq,
                                     rtc::irq,

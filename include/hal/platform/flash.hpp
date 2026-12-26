@@ -12,7 +12,8 @@
 /// The flash cannot be read meanwhile, so interrupts are off for the whole
 /// operation: an erase takes about 45 ms, 400 ms at worst, and hal::clock and
 /// received bytes lose that time.
-/// shortcut: core 0 only; stop core 1 too once it runs code from flash.
+/// Core 0 only: from core 1 it does nothing, and fails with Error::bus. Core 1
+/// waits in RAM meanwhile (multicore.hpp).
 #include <hal/flash.hpp>
 #include <hal/platform/clocks.hpp>
 #include <hal/platform/detail/park.hpp>

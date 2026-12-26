@@ -13,10 +13,20 @@
 ///   });
 /// @endcode
 /// The controller cannot send only an address: probe() reads one byte.
+///
+/// Two hal::dma channels take transfers of more than 16 bytes: one the commands
+/// (each a byte out or a byte in, the reason that writes cannot go straight
+/// from their buffer), one the bytes read.
+/// @code
+/// using bus = hal::i2c_controller<mcu::i2c0, {}, hal::dma<mcu::dma, 0>,
+///                                 hal::dma<mcu::dma, 1>>;
+/// // hal::interrupts<..., bus::irq, bus::dma_irq>
+/// @endcode
 #include <hal/i2c.hpp>
 #include <hal/platform/clocks.hpp>
 #include <hal/platform/detail/finish_on.hpp>
 #include <hal/platform/detail/regs.hpp>
+#include <hal/platform/dma.hpp>
 #include <hal/platform/interrupt.hpp>
 #include <hal/platform/resets.hpp>
 
@@ -30,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 
 namespace erworks::hal {
 /// @addtogroup i2c
@@ -38,8 +49,21 @@ namespace erworks::hal {
 /// An I2C controller: a hal::i2c_driver.
 /// @tparam G the instance (`mcu::i2c0`...).
 /// @tparam C the fastest bus speed allowed.
-template <auto G, i2c_config C = i2c_config{}>
+/// @tparam CommandDma a hal::dma channel for the commands, or no_dma.
+/// @tparam ReadDma another one for the bytes read; with both, list dma_irq in
+/// hal::interrupts too.
+template <auto       G,
+          i2c_config C        = i2c_config{},
+          typename CommandDma = no_dma,
+          typename ReadDma    = no_dma>
 struct i2c_controller : i2c {
+  static constexpr bool dma =
+    not std::is_same_v<CommandDma, no_dma>; ///< Long transfers go by DMA.
+  static_assert(dma != std::is_same_v<ReadDma, no_dma>,
+                "hal: I2C needs two DMA channels, or none");
+  static_assert(not dma or not std::is_same_v<CommandDma, ReadDma>,
+                "hal: I2C needs two different DMA channels");
+
   static constexpr std::uint32_t clk = clocks::sys_hz; ///< clk_sys.
   static constexpr std::uint32_t speed =
     std::min(hz<C.max_speed>, 1'000'000U); ///< SCL target, Hz.
@@ -72,6 +96,9 @@ struct i2c_controller : i2c {
     detail::set_reg<"ic_fs_spklen">(G, spike);
     detail::set_reg<"ic_sda_hold">(G, hold);
     detail::set_reg<"ic_intr_mask">(G, 0U);
+    if constexpr (dma) {
+      CommandDma::init();
+    }
   }
 
   static constexpr auto name =
@@ -95,6 +122,7 @@ struct i2c_controller : i2c {
         begin(addr, tx, rx);
       },
       [] {
+        stop_dma();
         init();
       });
   }
@@ -106,6 +134,7 @@ struct i2c_controller : i2c {
       // The FIFO is flushed and held empty until the read below; the
       // controller sends the STOP by itself.
       auto const source = detail::get_reg<"ic_tx_abrt_source">(G);
+      stop_dma(); // or it would go on once the FIFO opens
       static_cast<void>(detail::get_reg<"ic_clr_tx_abrt">(G));
       to_send = 0;
       if ((source & 1U << 12U) !=
@@ -118,11 +147,37 @@ struct i2c_controller : i2c {
                                                                 : Error::bus);
       detail::set_reg<"ic_intr_mask">(G, tx_abort | stopped);
     }
+    if (by_dma) {
+      if ((status & stopped) != 0) {
+        // The last byte may still be on its way to the buffer.
+        if constexpr (dma) {
+          if (outcome) {
+            outcome = detail::poll([] {
+              return not ReadDma::running();
+            });
+          }
+          read_errors();
+        }
+        stop_dma();
+        end(outcome);
+      }
+      return;
+    }
     receive();
     if ((status & stopped) != 0) {
       end(outcome);
     } else {
       send();
+    }
+  }
+
+  /// The DMA channels' interrupt: the next commands.
+  static void on_dma_irq() {
+    if constexpr (dma) {
+      read_errors();
+      if (CommandDma::finished() and to_send != 0) {
+        send_block();
+      }
     }
   }
 
@@ -146,8 +201,19 @@ struct i2c_controller : i2c {
     });
 
   /// Its cib configuration: the flow and its step.
-  constexpr static auto config =
-    cib::config(cib::exports<irq_flow>, cib::extend<irq_flow>(*irq_step));
+  constexpr static auto config = [] {
+    constexpr auto own =
+      cib::config(cib::exports<irq_flow>, cib::extend<irq_flow>(*irq_step));
+    if constexpr (dma) {
+      return cib::config(own,
+                         detail::dma_interrupt<i2c_controller, name>::config);
+    } else {
+      return own;
+    }
+  }();
+
+  /// Both DMA channels' interrupt, for hal::interrupts.
+  using dma_irq = typename detail::dma_interrupt<i2c_controller, name>::irq;
 
 private:
   static inline std::span<std::byte const> pending_tx{};
@@ -157,6 +223,10 @@ private:
   static inline std::size_t on_the_way{}; ///< Asked for, not received yet.
   static inline bool        first_read{};
   static inline result<>    outcome{};
+  static inline bool        by_dma{}; ///< This transfer.
+  /// Commands for the DMA. shortcut: an interrupt for every 32 bytes; make it
+  /// larger if that is too many.
+  static inline std::array<std::uint16_t, 32> block{};
 
   // IC_INTR_STAT, IC_INTR_MASK
   static constexpr std::uint32_t rx_full = 1U << 2U, tx_empty = 1U << 4U,
@@ -180,9 +250,66 @@ private:
     detail::set_reg<"ic_tar">(G, addr);
     detail::set_reg<"ic_enable">(G, 1U);
     static_cast<void>(detail::get_reg<"ic_clr_intr">(G));
+    if constexpr (dma) {
+      by_dma = to_send > 16;
+      detail::set_reg<"ic_dma_cr">(G, by_dma ? 0b11U : 0U); // TDMAE, RDMAE
+      if (by_dma) {
+        if (not rx.empty()) {
+          ReadDma::template start<1>(detail::tx_request<G> + 1,
+                                     detail::dma_memory(rx.data()), data(),
+                                     static_cast<std::uint32_t>(rx.size()));
+        }
+        send_block();
+        detail::set_reg<"ic_intr_mask">(G, tx_abort | stopped);
+        return;
+      }
+    }
     send();
     detail::set_reg<"ic_intr_mask">(G, rx_full | tx_abort | stopped |
                                          (to_send != 0 ? tx_empty : 0U));
+  }
+
+  /// The next byte out or in.
+  static auto next_command() -> std::uint32_t {
+    std::uint32_t command = to_send == 1 ? 1U << 9U : 0U; // STOP
+    if (to_send > to_read) {
+      command    |= std::to_integer<std::uint32_t>(pending_tx.front());
+      pending_tx  = pending_tx.subspan(1);
+    } else {
+      --to_read;
+      command    |= 1U << 8U | (first_read ? 1U << 10U : 0U); // CMD, RESTART
+      first_read  = false;
+    }
+    --to_send;
+    return command;
+  }
+
+  static auto data() -> detail::dma_end {
+    return {detail::reg_address<"ic_data_cmd">(G), false};
+  }
+
+  static void send_block() {
+    std::uint32_t n = 0;
+    while (n < block.size() and to_send != 0) {
+      block[n++] = static_cast<std::uint16_t>(next_command());
+    }
+    CommandDma::template start<2>(detail::tx_request<G>, data(),
+                                  detail::dma_memory(block.data()), n);
+  }
+
+  static void read_errors() {
+    if (auto const r = ReadDma::finished(); r and not *r) {
+      outcome = *r;
+    }
+  }
+
+  static void stop_dma() {
+    if constexpr (dma) {
+      if (by_dma) {
+        CommandDma::stop();
+        ReadDma::stop();
+      }
+    }
   }
 
   /// Commands while they fit; reads only as many as the receive FIFO holds.
@@ -192,21 +319,13 @@ private:
     }
     while (to_send != 0 and
            (detail::get_reg<"ic_status">(G) & tx_not_full) != 0) {
-      std::uint32_t command = to_send == 1 ? 1U << 9U : 0U; // STOP
-      if (to_send > to_read) {
-        command    |= std::to_integer<std::uint32_t>(pending_tx.front());
-        pending_tx  = pending_tx.subspan(1);
-      } else {
+      if (to_send <= to_read) {
         if (on_the_way == 16) {
           break;
         }
         ++on_the_way;
-        --to_read;
-        command    |= 1U << 8U | (first_read ? 1U << 10U : 0U); // CMD, RESTART
-        first_read  = false;
       }
-      --to_send;
-      detail::set_reg<"ic_data_cmd">(G, command);
+      detail::set_reg<"ic_data_cmd">(G, next_command());
     }
     if (to_send == 0) {
       detail::clear_bits<"ic_intr_mask">(G, tx_empty);

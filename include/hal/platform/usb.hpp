@@ -11,9 +11,11 @@
 /// while (true) { dev.task(); }
 /// @endcode
 ///
-/// shortcut: a device only, no host; one buffer for each endpoint; and RP2040
+/// The same controller as a host: usb_host.hpp.
+///
+/// shortcut: one buffer for each endpoint; and RP2040
 /// silicon from B2 on (B0 and B1 need the workaround for erratum E5).
-#include <hal/platform/detail/regs.hpp>
+#include <hal/platform/detail/usb_memory.hpp>
 #include <hal/usb.hpp>
 
 #include <pico/mcu.hpp>
@@ -36,18 +38,8 @@ template <auto G>
 struct usb {
   /// Out of reset, on the USB pins, as if VBUS were always there.
   static void init() {
-    constexpr auto bit =
-      detail::field_mask<"reset", "usbctrl", decltype(mcu::resets)>;
-    detail::set_bits<"reset">(mcu::resets, bit);
-    detail::clear_bits<"reset">(mcu::resets, bit);
-    while ((detail::get_reg<"reset_done">(mcu::resets) & bit) == 0) {}
-    for (std::uint32_t a = 0; a < buffers; a += 4) {
-      word(a) = 0;
-    }
+    detail::start_usb<G>(false);
     forget();
-    detail::set_reg<"usb_muxing">(G, 1U << 3U | 1U);    // SOFTCON, TO_PHY
-    detail::set_reg<"usb_pwr">(G, 1U << 3U | 1U << 2U); // VBUS_DETECT, forced
-    detail::set_reg<"main_ctrl">(G, 1U); // CONTROLLER_EN; RP2350: PHY_ISO off
     detail::set_reg<"sie_ctrl">(G, 1U << 29U); // EP0_INT_1BUF
   }
 
@@ -76,7 +68,7 @@ struct usb {
     // Configured again: the same buffer.
     if (size[e] < max) {
       auto const bytes = (max + 63U) & ~63U;
-      if (free + bytes > memory) {
+      if (free + bytes > m::size) {
         return;
       }
       at[e]    = static_cast<std::uint16_t>(free);
@@ -199,12 +191,10 @@ private:
   // SIE_STATUS
   static constexpr std::uint32_t bus_reset      = 1U << 19U,
                                  setup_received = 1U << 17U;
-  // Buffer control: LENGTH_0 below them.
-  static constexpr std::uint32_t available = 1U << 10U, stalled = 1U << 11U,
-                                 pid1 = 1U << 13U, full = 1U << 15U;
-  // The memory: SETUP, the controls, EP0's buffer (both ways), the others'.
-  static constexpr std::uint32_t ep0_buffer = 0x100, buffers = 0x180,
-                                 memory = 4096;
+  using m                                       = detail::usb_memory;
+  static constexpr auto          available = m::available, stalled = m::stalled,
+                                 full = m::full, buffers = m::buffers;
+  static constexpr std::uint32_t ep0_buffer = 0x100; ///< Both ways.
 
   // Of endpoint n the IN direction is 2n, the OUT direction 2n + 1: the order
   // of BUFF_STATUS and of the controls.
@@ -233,16 +223,12 @@ private:
     setup             = false;
   }
 
-  static auto base() -> std::uintptr_t {
-    return detail::reg_address<"setup_packet_low">(mcu::usb_device_dpram);
-  }
-
   static auto word(std::uint32_t a) -> std::uint32_t volatile & {
-    return *reinterpret_cast<std::uint32_t volatile *>(base() + a);
+    return m::word(a);
   }
 
   static auto byte(std::size_t a) -> std::uint8_t volatile & {
-    return *reinterpret_cast<std::uint8_t volatile *>(base() + a);
+    return m::byte(a);
   }
 
   static auto endpoint_control(unsigned e) -> std::uint32_t volatile & {
@@ -255,15 +241,9 @@ private:
 
   /// Hands the buffer over, with the packet's PID.
   static void arm(unsigned e, std::uint32_t control) {
-    control           |= (data1 >> e & 1U) != 0 ? pid1 : 0U;
-    data1             ^= 1U << e;
-    buffer_control(e)  = control;
-    // The controller must see the rest before AVAILABLE: a cycle of its 48 MHz
-    // is at most 4 of clk_sys.
-    for (int i = 0; i < 4; ++i) {
-      asm volatile("nop\n nop\n nop");
-    }
-    buffer_control(e) = control | available;
+    control |= (data1 >> e & 1U) != 0 ? m::pid1 : 0U;
+    data1   ^= 1U << e;
+    m::hand_over(buffer_control(e), control);
   }
 
   static void receive(unsigned e) {

@@ -2,9 +2,14 @@
 # before every groov header), built with the native compiler.
 if add_languages('cpp', native: true, required: false)
   ut_dep = subproject('ut').get_variable('boostut_dep')
-  foreach name : [
+  names = [
     'analog', 'buses', 'clocks', 'dma', 'gpio', 'multicore', 'rtc', 'usb',
+    'usb_host',
   ]
+  if chip == 'rp2350'
+    names += 'hstx'
+  endif
+  foreach name : names
     test(name, executable(name + '_test', name + '_test.cpp',
       dependencies: [headers_dep, ut_dep],
       cpp_args: [

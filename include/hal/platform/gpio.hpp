@@ -33,6 +33,7 @@ enum class Function : std::uint8_t {
   sio  = 5, ///< The cores: output() and input() select it.
   pio0 = 6,
   pio1 = 7,
+  hstx = 0, ///< RP2350 only: GPIO12 to 19.
 };
 
 /// One GPIO pin: setup, and read(), write() and toggle() from hal::gpio.

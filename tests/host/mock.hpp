@@ -104,6 +104,7 @@ using mocks = make_test_bus_list<test_bus<Names, mock::bus<Names>>...>;
 using test_bus_list = mocks<"adc",
                             "clocks",
                             "dma",
+                            "hstx_ctrl",
                             "i2c0",
                             "i2c1",
                             "io_bank0",
