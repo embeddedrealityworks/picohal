@@ -1,0 +1,211 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [dev, main]
+
+permissions:
+  contents: read
+
+env:
+  # The atfe-wide release: libc++ with wide characters for every ATfE version.
+  ATFE_WIDE: "202612253"
+  # The host tests' compiler.
+  CC_FOR_BUILD: clang
+  CXX_FOR_BUILD: clang++
+
+jobs:
+  # Each chip with every LLVM we support: the examples linked for the target,
+  # and the host tests with the native LLVM of the same version.
+  build:
+    name: ${{ matrix.board }} (LLVM ${{ matrix.toolchain.llvm }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [pico, pico2]
+        toolchain:
+          - llvm: 21
+            atfe: 21.1.1
+            sha256: fd7fcc2eb4c88c53b71c45f9c6aa83317d45da5c1b51b0720c66f1ac70151e6e
+          - llvm: 22
+            atfe: 22.1.0
+            sha256: e2e9e637bba097ba6e4bae6982883fe705ffd7e8c3a7dc876964835ef1c7a724
+          - llvm: 23
+            atfe: 23.1.0
+            sha256: a7be511613af15151c93961ad39c8cf9ae6889a453c8b547f42f4051a416dc8e
+    env:
+      LLVM: ${{ matrix.toolchain.llvm }}
+      ATFE: ${{ matrix.toolchain.atfe }}
+      ATFE_SHA256: ${{ matrix.toolchain.sha256 }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - &meson
+        name: Install meson, clone subprojects over HTTPS
+        run: |
+          sudo pip install --break-system-packages --upgrade meson ninja
+          git config --global url."https://github.com/".insteadOf git@github.com:
+
+      - &llvm
+        name: Install native LLVM
+        run: |
+          V=$LLVM
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.sh" https://apt.llvm.org/llvm.sh
+          sudo bash "$RUNNER_TEMP/llvm.sh" "$V" all
+
+          # The runner image registers these as masters, which can't become slaves.
+          for t in clang clang++ clang-format clang-tidy run-clang-tidy llvm-config; do
+            sudo update-alternatives --remove-all "$t" 2>/dev/null || true
+          done
+          slaves() { for t in "$@"; do echo "--slave /usr/bin/$t $t /usr/bin/$t-$V"; done; }
+          sudo update-alternatives \
+            --install /usr/bin/llvm-config llvm-config "/usr/bin/llvm-config-$V" 100 \
+            $(slaves llvm-{addr2line,ar,as,cov,cxxfilt,dis,dwarfdump,link,nm,objcopy,objdump,profdata,ranlib,readelf,readobj,size,strings,strip,symbolizer})
+          sudo update-alternatives \
+            --install /usr/bin/clang clang "/usr/bin/clang-$V" 100 \
+            $(slaves clang++ clang-cpp clang-format git-clang-format clang-tidy clangd run-clang-tidy ld.lld lld lldb)
+          for t in clang clang++ ld.lld llvm-ar; do
+            "$t" --version | grep -E "(version|LLD) $V\."
+          done
+
+      - &atfe-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/atfe.tar.xz
+          key: atfe-${{ env.ATFE_SHA256 }}
+
+      - &atfe
+        name: Install Arm Toolchain for Embedded
+        run: |
+          [ -f ~/atfe.tar.xz ] || curl -fsSL --retry 3 -o ~/atfe.tar.xz \
+            "https://github.com/arm/arm-toolchain/releases/download/release-$ATFE-ATfE/ATfE-$ATFE-Linux-x86_64.tar.xz"
+          echo "$ATFE_SHA256  $HOME/atfe.tar.xz" | sha256sum -c
+          sudo mkdir -p "/opt/toolchain/llvm-$LLVM"
+          sudo tar -xf ~/atfe.tar.xz -C "/opt/toolchain/llvm-$LLVM" --strip-components=1
+          # libc++ with wide characters, from our atfe-wide.
+          overlay=ATfE-$ATFE-libcxx-wide-overlay.tar.xz
+          for f in "$overlay" "$overlay.sha256"; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$f" \
+              "https://github.com/embeddedrealityworks/atfe-wide/releases/download/$ATFE_WIDE/$f"
+          done
+          (cd "$RUNNER_TEMP" && sha256sum -c "$overlay.sha256")
+          sudo tar -xf "$RUNNER_TEMP/$overlay" -C "/opt/toolchain/llvm-$LLVM"
+          "/opt/toolchain/llvm-$LLVM/bin/clang" --version
+
+      # hal's cross file, for this toolchain.
+      - &toolchain
+        name: Cross file
+        run: |
+          meson subprojects download hal
+          sed "s@^toolchain = .*@toolchain = '/opt/toolchain/llvm-$LLVM'@" \
+            subprojects/hal/cross/toolchain-embedded-docker.ini > "$RUNNER_TEMP/toolchain.ini"
+
+      - name: Configure
+        run: meson setup build --cross-file "$RUNNER_TEMP/toolchain.ini" --cross-file boards/${{ matrix.board }}.ini
+      - name: Build
+        run: meson compile -C build --ninja-args=-k0
+      - name: Test
+        run: meson test -C build --print-errorlogs
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.toolchain.llvm == 23
+        with:
+          name: examples-${{ matrix.board }}
+          path: |
+            build/examples/*.elf
+            build/examples/*.uf2
+          if-no-files-found: error
+
+  # The host tests of both chips again, with coverage.
+  coverage:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env: &llvm23
+      LLVM: 23
+      ATFE: 23.1.0
+      ATFE_SHA256: a7be511613af15151c93961ad39c8cf9ae6889a453c8b547f42f4051a416dc8e
+    steps:
+      - uses: actions/checkout@v7
+      - *meson
+      - *llvm
+      - *atfe-cache
+      - *atfe
+      - *toolchain
+      - name: Build and test
+        run: |
+          cat > native.ini <<'EOF'
+          [built-in options]
+          cpp_args = ['-fprofile-instr-generate', '-fcoverage-mapping']
+          cpp_link_args = ['-fprofile-instr-generate']
+          EOF
+          tests=$(echo tests/host/{analog,buses,clocks,gpio}_test)
+          for board in pico pico2; do
+            meson setup "build-$board" --native-file native.ini \
+              --cross-file "$RUNNER_TEMP/toolchain.ini" --cross-file "boards/$board.ini"
+            ninja -C "build-$board" $tests
+            LLVM_PROFILE_FILE="$PWD/cov/$board-%p.profraw" \
+              meson test -C "build-$board" --no-rebuild --print-errorlogs analog buses clocks gpio
+          done
+      - name: Report
+        run: |
+          llvm-profdata merge -sparse cov/*.profraw -o cov/host.profdata
+          objects=(build-pico*/tests/host/*_test)
+          args=("${objects[0]}" $(printf -- "-object=%s " "${objects[@]:1}") -instr-profile=cov/host.profdata
+                -ignore-filename-regex='(subprojects|tests|chips)/')
+          llvm-cov export -format=lcov "${args[@]}" > coverage.lcov
+          llvm-cov show -format=html -output-dir=coverage-html "${args[@]}"
+          { echo '### Host test coverage'; echo '```'; llvm-cov report "${args[@]}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: |
+            coverage.lcov
+            coverage-html/
+
+  # Gates: clang-format, and the clang static analyzer (clang-tidy's
+  # clang-analyzer-* checks) on the target and host files. The full .clang-tidy
+  # set runs as a report only, as in stm32.
+  analysis:
+    name: Static analysis
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env: *llvm23
+    steps:
+      - uses: actions/checkout@v7
+      - *meson
+      - *llvm
+      - *atfe-cache
+      - *atfe
+      - *toolchain
+      - name: clang-format
+        run: git ls-files '*.cpp' '*.hpp' ':!chips/' | xargs clang-format --dry-run --Werror
+      - name: Configure
+        run: |
+          for board in pico pico2; do
+            meson setup "build-$board" --cross-file "$RUNNER_TEMP/toolchain.ini" --cross-file "boards/$board.ini"
+          done
+          ninja -C build-pico boot2.cpp # clang-tidy reads it
+      # StackAddressEscape: async's operation states hold their own address and
+      # are constructed in place, which the analyzer takes for a dangling return.
+      - name: clang static analyzer
+        run: |
+          for board in pico pico2; do
+            scripts/clang-tidy.sh "build-$board" "/opt/toolchain/llvm-$LLVM" \
+              --checks='-*,clang-analyzer-*,-clang-analyzer-core.StackAddressEscape' --warnings-as-errors='*'
+          done
+      - name: clang-tidy report (not gating)
+        run: |
+          for board in pico pico2; do
+            scripts/clang-tidy.sh "build-$board" "/opt/toolchain/llvm-$LLVM" \
+              --warnings-as-errors='' --exclude-header-filter='(subprojects|chips)/.*'
+          done > clang-tidy.txt 2>&1 || true
+          { echo '### clang-tidy findings (hand-written code)'; echo '```'
+            grep -oE '\[[a-z0-9.,-]+\]$' clang-tidy.txt | sort | uniq -c | sort -rn | head -25
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: clang-tidy
+          path: clang-tidy.txt

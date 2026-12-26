@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""
+SVD to GROOV C++ header generator for the RP2040 and RP2350.
+
+The stm32 subproject's svd2groov.py for two chips: no families, versions or
+overlays. For each SVD, chips/<chip>/include/pico/ gets one
+peripherals/<type>.hpp per kind of peripheral (its register templates, then the
+group) and chip.hpp (the instances, the interrupts). The SVDs are the Pico
+SDK's:
+
+    python3 scripts/svd2groov.py -o chips \\
+      pico-sdk/src/rp2040/hardware_regs/RP2040.svd \\
+      pico-sdk/src/rp2350/hardware_regs/RP2350.svd
+"""
+
+import argparse
+import re
+import shutil
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+# Not peripherals: a holder for the spare interrupts, the non-secure views of
+# PPB and SIO, and the OTP's contents (thousands of rows).
+SKIPPED = {'VIRTUAL', 'PPB_NS', 'SIO_NS', 'OTP_DATA', 'OTP_DATA_RAW'}
+# Kinds that dropping the instance number does not name.
+TYPES = {'PLL_SYS': 'pll', 'SHA256': 'sha256'}
+
+
+@dataclass(frozen=True)
+class Field:
+    name: str
+    msb: int
+    lsb: int
+    access: str
+    cpp_type: str
+
+
+@dataclass
+class Register:
+    name: str
+    offset: int
+    access: str
+    fields: tuple[Field, ...]
+
+
+@dataclass
+class Peripheral:
+    name: str
+    base: int
+    source: str  # the peripheral whose registers these are: itself, or derivedFrom
+    registers: list[Register]
+    interrupts: list[tuple[int, str]]
+
+
+def integer(text: str | None) -> int:
+    return int(text.strip(), 0) if text else 0
+
+
+def access_of(elem: ET.Element, inherited: str) -> str:
+    if elem.findtext('modifiedWriteValues') == 'oneToClear':
+        return 'rc_w1'
+    return {'read-write': 'rw', 'read-only': 'ro',
+            'write-only': 'wo'}.get(elem.findtext('access'), inherited)
+
+
+def cpp_type(name: str, width: int, access: str) -> str:
+    """A 1-bit field's enum from its name and access, else the smallest integer."""
+    if width == 1:
+        if name.startswith('RESERVED'):
+            return 'bool'
+        if access in ('ro', 'rc_w1'):
+            return 'common::bit_flag'
+        if name.endswith(('EN', 'ENABLE')):
+            return 'common::bit_enable'
+        return 'common::bit_value'
+    return f'std::uint{8 if width <= 8 else 16 if width <= 16 else 32}_t'
+
+
+def make_field(name: str, msb: int, lsb: int, access: str) -> Field:
+    return Field(name.lower(), msb, lsb, access, cpp_type(name, msb - lsb + 1, access))
+
+
+def parse_register(elem: ET.Element) -> Register:
+    name = elem.findtext('name')
+    access = access_of(elem, 'rw')
+    fields = []
+    for f in elem.iterfind('fields/field'):
+        m = re.fullmatch(r'\[(\d+):(\d+)\]', f.findtext('bitRange') or '')
+        if not m:
+            raise SystemExit(f'{name}.{f.findtext("name")}: no bitRange')
+        fields.append(make_field(f.findtext('name'), int(m[1]), int(m[2]), access_of(f, access)))
+    if not fields:
+        fields = [make_field('VALUE', 31, 0, access)]
+    # The gaps, so that a full write leaves nothing to read back.
+    reserved, top = [], 32
+    for f in sorted(fields, key=lambda f: -f.msb) + [None]:
+        below = f.msb + 1 if f else 0
+        if below < top:
+            reserved.append((top - 1, below))
+        elif below > top:
+            raise SystemExit(f'{name}: fields overlap at {f.name}')
+        top = f.lsb if f else 0
+    fields += [make_field(f'RESERVED{i}', msb, lsb, 'ro')
+               for i, (msb, lsb) in enumerate(reversed(reserved))]
+    fields.sort(key=lambda f: -f.msb)
+    return Register(name.lower(), integer(elem.findtext('addressOffset')), access, tuple(fields))
+
+
+def parse_svd(path: str) -> tuple[str, int, list[Peripheral]]:
+    """The chip's name, its NVIC priority bits and its peripherals."""
+    root = ET.parse(path).getroot()
+    peripherals: dict[str, Peripheral] = {}
+    for p in root.iterfind('peripherals/peripheral'):
+        name, source = p.findtext('name'), p.get('derivedFrom')
+        if source and source not in peripherals:
+            raise SystemExit(f'{path}: {name} derives from {source}, not seen before it')
+        peripherals[name] = Peripheral(
+            name, integer(p.findtext('baseAddress')), source or name,
+            peripherals[source].registers if source
+            else [parse_register(r) for r in p.iterfind('registers/register')],
+            [(integer(i.findtext('value')), i.findtext('name').lower())
+             for i in p.iterfind('interrupt')])
+    return (root.findtext('name').lower(), integer(root.findtext('cpu/nvicPrioBits')),
+            list(peripherals.values()))
+
+
+def type_of(p: Peripheral) -> str:
+    return TYPES.get(p.source) or re.sub(r'\d+$', '', p.source).lower()
+
+
+def address(value: int) -> str:
+    return f"0x{value >> 16:04x}'{value & 0xffff:04x}"
+
+
+def peripheral_header(chip: str, kind: str, registers: list[Register]) -> str:
+    out = [f'/* File autogenerated with svd2groov for {chip} */', '#pragma once',
+           '#include <groov/groov.hpp>', '#include <pico/common/access.hpp>',
+           '#include <pico/common/bittypes.hpp>', 'namespace erworks::pico::registers {']
+    templates: dict[tuple, str] = {}  # registers with the same fields share one
+    for r in registers:
+        key = (r.access, r.fields)
+        if key in templates:
+            continue
+        templates[key] = f'{kind}_{r.name}_tt'
+        out += ['', 'template <stdx::ct_string name, std::uint32_t baseaddress, '
+                'std::uint32_t offset>',
+                f'using {templates[key]} =', '  groov::reg<name, std::uint32_t,',
+                '             static_cast<std::uintptr_t>(baseaddress + offset),',
+                f'             common::access::{r.access},']
+        lines = []
+        for f in r.fields:
+            own = f', common::access::{f.access}' if f.access != r.access else ''
+            lines.append(f'             groov::field<"{f.name}", {f.cpp_type}, '
+                         f'{f.msb}, {f.lsb}{own}>')
+        out.append(',\n'.join(lines) + '>;')
+    out += ['', '} // namespace erworks::pico::registers',
+            'namespace erworks::pico::peripherals {', '',
+            'template <stdx::ct_string name, std::uint32_t baseaddress>',
+            f'using {kind}_t =', '  groov::group<name, groov::mmio_bus<>,']
+    out.append(',\n'.join(
+        f'               registers::{templates[r.access, r.fields]}'
+        f'<"{r.name}", baseaddress, 0x{r.offset:x}>' for r in registers) + '>;')
+    return '\n'.join(out + ['', '} // namespace erworks::pico::peripherals', ''])
+
+
+def chip_header(chip: str, prio_bits: int, peripherals: list[Peripheral],
+                interrupts: dict[int, str], absent: set[str]) -> str:
+    out = [f'/* File autogenerated with svd2groov for {chip} */', '#pragma once', '']
+    out += [f'#include <pico/peripherals/{t}.hpp>' for t in sorted({type_of(p) for p in peripherals})]
+    out += ['', '#include <pico/common/instances.hpp>', '', 'namespace erworks::pico {', '',
+            '/// The bits an interrupt priority has.',
+            f'inline constexpr unsigned nvic_prio_bits = {prio_bits};', '']
+    out += [f'inline constexpr instance<"{p.name.lower()}", {address(p.base)}, '
+            f'peripherals::{type_of(p)}_t> {p.name.lower()}{{}};' for p in peripherals]
+    out += ['', "// The other chips' only: code may name them in a branch not taken here."]
+    out += [f'inline constexpr absent {n.lower()}{{}};' for n in sorted(absent)]
+    out += ['', '/// The interrupts, by IRQ number.', 'inline constexpr irq_entry irqs[] = {']
+    out += [f'  {{"{name}", {number}}},' for number, name in sorted(interrupts.items())]
+    return '\n'.join(out + ['};', '', '} // namespace erworks::pico', ''])
+
+
+def generate(chip: str, prio_bits: int, everything: list[Peripheral], names: set[str],
+             output: Path) -> None:
+    interrupts: dict[int, str] = {}
+    for p in everything:
+        for number, name in p.interrupts:
+            interrupts.setdefault(number, name)
+    peripherals = [p for p in everything if p.name not in SKIPPED]
+    kinds: dict[str, str] = defaultdict(str)
+    for p in peripherals:
+        if kinds.setdefault(type_of(p), p.source) != p.source:
+            raise SystemExit(f'{chip}: {p.source} and {kinds[type_of(p)]} are both {type_of(p)}')
+
+    root = output / chip / 'include' / 'pico'
+    # Nothing hand-written in there.
+    shutil.rmtree(root, ignore_errors=True)
+    (root / 'peripherals').mkdir(parents=True)
+    for p in peripherals:
+        if p.name == p.source:
+            (root / 'peripherals' / f'{type_of(p)}.hpp').write_text(
+                peripheral_header(chip, type_of(p), p.registers))
+    (root / 'chip.hpp').write_text(chip_header(
+        chip, prio_bits, peripherals, interrupts, names - {p.name for p in peripherals}))
+    print(f'{chip}: {len(peripherals)} peripherals, {len(interrupts)} interrupts')
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('svd', nargs='+')
+    parser.add_argument('-o', '--output', type=Path, required=True)
+    args = parser.parse_args()
+    chips = [parse_svd(svd) for svd in args.svd]
+    names = {p.name for _, _, ps in chips for p in ps} - SKIPPED
+    for chip in chips:
+        generate(*chip, names, args.output)
+
+
+if __name__ == '__main__':
+    main()

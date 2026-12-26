@@ -1,2 +1,112 @@
 # picohal
-Rpi Pico HAL library
+
+Raspberry Pi RP2040 and RP2350 implementation of the portable `hal` interfaces:
+`<hal/platform/...>` headers, register definitions (`chips/`), and the runtime:
+startup code (`src/`), the linker script and what the boot ROM needs. RP2350
+runs on its Arm cores, in the Secure state.
+
+Applications run through `cib::top` with the `hal::system` component
+(`<hal/platform/system.hpp>`), which applies the clock tree in
+`cib::EarlyRuntimeInit`, and `hal::interrupts<Irqs...>`
+(`<hal/platform/interrupt.hpp>`), which generates the vector table from cib's
+`interrupt::manager` and enables the listed IRQs; every image lists it, with no
+IRQs if it needs none. See `examples/empty.cpp`, and `examples/blinky.cpp` for
+an LED and a UART.
+
+`hal::clock` (`<hal/platform/time.hpp>`) adds SysTick at 1 kHz (its IRQ is
+`hal::clock::irq`), `delay()` and `deadline()`, and the timers behind
+`hal::delay` and `hal::timeout_after`, which run in PendSV: list
+`hal::clock::timer_irq` too, or they never fire.
+
+## Drivers
+
+The buses implement hal's sender interfaces and run on their interrupts. Each
+is a cib component: list it, and its `irq` in `hal::interrupts`; an operation
+whose interrupt is not listed never completes. The application sets the pins and
+calls `init()`.
+
+| Type | hal interface | Notes |
+|---|---|---|
+| `hal::pin<N>` (`gpio.hpp`) | `gpio_input_driver`, `gpio_output_driver` | `output()`, `input()`, `alternate(hal::Function::uart)`, `analog()` |
+| `hal::pin_irq<Pin, Edge>` (`exti.hpp`) | `pin_interrupt` | polled, or calls `hal::gpio_changed` |
+| `hal::uart<G, C>` (`uart.hpp`) | `serial_driver` | needs `hal::clock`; received bytes go to `hal::serial_received` |
+| `hal::spi_controller<G, C>` (`spi.hpp`) | `spi_driver` | most significant bit first only |
+| `hal::i2c_controller<G, C>` (`i2c.hpp`) | `i2c_driver` | up to 1 MHz; `probe()` reads a byte |
+| `hal::adc<G, C>`, `hal::internal_sensors<Adc>` (`adc.hpp`) | `adc_device`, `temperature_sensor` | 12 bits |
+| `hal::pwm<Slice, C>`, `hal::periodic<G, Rate>` (`timer.hpp`) | `pwm_output`, `periodic_timer` | `hal::pwm_slice(pin)`, `hal::pwm_channel(pin)` |
+| `hal::iwdg<G, C>`, `hal::reset_cause()` (`watchdog.hpp`) | `watchdog` | up to 8.3 s (RP2040) or 16.7 s |
+| `hal::flash<>` (`flash.hpp`) | `flash_memory` | interrupts are off during an erase or a program |
+| `hal::rng<G>` (`rng.hpp`) | `random_source` | `mcu::trng` on RP2350; `mcu::rosc` on RP2040, not for keys |
+| `hal::chip` (`chip.hpp`) | `chip_info` | unique id, reset, the USB boot drive |
+
+There is no timeout in the bus drivers: compose one with `hal::timeout_after`; a
+stopped operation leaves the buffers alone.
+
+Not there yet: USB, DMA, PIO, the second core, I2C and SPI targets, the RTC.
+Core 1 stays in the boot ROM; critical sections and atomics mask the interrupts
+of one core only.
+
+## Chip, board and clocks
+
+They come from the cross file's `[properties]`:
+
+| Property | Default | |
+|---|---|---|
+| `pico_mcu` | | `'RP2040'` or `'RP2350'` |
+| `pico_flash_kb` | | size of the flash chip |
+| `pico_gpios` | 30 | 48 for the RP2350B |
+| `pico_xosc_hz` | 12000000 | the crystal: 5 to 15 whole MHz |
+| `pico_sys_hz` | 125000000, RP2350 150000000 | the cores, UART and SPI; the PLL settings are found at compile time |
+| `pico_stack_size` | 2048 | checked by the linker |
+
+`boards/` has the Pico and the Pico 2; they go after a toolchain file:
+
+```bash
+export CC_FOR_BUILD=clang CXX_FOR_BUILD=clang++   # the host tests' compiler
+meson subprojects download hal
+meson setup build --cross-file subprojects/hal/cross/toolchain-embedded-docker.ini \
+                  --cross-file boards/pico2.ini
+meson compile -C build
+meson test -C build
+```
+
+## Loading an image
+
+Each example is built as `.elf`, `.bin` and `.uf2`. Hold BOOTSEL while plugging
+the board in and copy the `.uf2` to the drive that appears, or load the `.elf`
+with a debug probe or `picotool`.
+
+`scripts/uf2.py` makes the `.uf2` from the `.bin`. RP2040 images start with the
+second stage bootloader (`src/boot2.S`, for flash chips like the Pico's
+W25Q16JV: quad reads at a quarter of the core clock); `scripts/boot2.py` adds the
+checksum. RP2350 images have the block the boot ROM looks for
+(`src/image_def.cpp`) after the vector table.
+
+## Registers
+
+`chips/<chip>/include/pico/` has a Groov group per peripheral, generated from the
+Pico SDK's SVD files:
+
+```bash
+python3 scripts/svd2groov.py -o chips \
+  pico-sdk/src/rp2040/hardware_regs/RP2040.svd \
+  pico-sdk/src/rp2350/hardware_regs/RP2350.svd
+```
+
+`<pico/mcu.hpp>` names the configured chip's instances `mcu::uart0`,
+`mcu::sio`..., with the SVD's register and field names in lower case. An
+instance costs nothing until code uses it:
+
+```cpp
+using namespace groov::literals;
+groov::sync_write(mcu::watchdog("scratch0.scratch0"_f = 42U));
+```
+
+## Tests
+
+`meson test` runs the drivers of the configured chip on mock registers
+(`tests/host/`, with the native compiler) and the scripts' self-checks.
+
+## License
+
+MIT, but for what comes from the Raspberry Pi Pico SDK (`LICENSE.pico-sdk`).
