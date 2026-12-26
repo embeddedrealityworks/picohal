@@ -48,6 +48,7 @@ using i2c  = hal::
 using adc    = hal::adc<mcu::adc>;
 using sensor = hal::internal_sensors<adc>;
 using pwm    = hal::pwm<hal::pwm_slice(25)>;
+using fan    = hal::capture<mcu::pio0, 1, 16>;
 using dog    = hal::iwdg<mcu::watchdog>;
 using usb    = hal::usb<mcu::usb>;
 using host   = hal::usb_host<mcu::usb>;
@@ -151,6 +152,7 @@ static_assert(hal::adc_device<adc>);
 static_assert(hal::temperature_sensor<sensor>);
 static_assert(hal::pwm_output<pwm>);
 static_assert(hal::periodic_timer<tick>);
+static_assert(hal::pulse_capture<fan>);
 static_assert(hal::watchdog<dog>);
 static_assert(hal::random_source<rng>);
 static_assert(hal::pin_interrupt<press>);
@@ -198,6 +200,8 @@ struct app {
     start(sensor::temperature());
     pwm::init();
     pwm::duty(hal::pwm_channel(25), 250);
+    fan::init();
+    sink = fan::read(20 * ms).has_value();
     tick::start();
     sink = tick::wait(20 * ms).has_value();
     rng::init();

@@ -41,6 +41,7 @@ calls `init()`.
 | `hal::dvi<G, Timing, Data, Control>` (`hstx.hpp`) | `framebuffer_display` | RP2350 only; DVI from a frame buffer of half the size, by two DMA channels; 640x480 needs `pico_sys_hz = 126000000` |
 | `hal::adc_scan<G, C, Handler, Dma>` (`adc.hpp`) | `adc_stream` | continuous conversions, 733 to 500000 a second |
 | `hal::adc<G, C>`, `hal::internal_sensors<Adc>` (`adc.hpp`) | `adc_device`, `temperature_sensor` | 12 bits |
+| `hal::capture<G, Sm, Pin>` (`timer.hpp`) | `pulse_capture` | a PIO state machine measures the next period and high time |
 | `hal::pwm<Slice, C>`, `hal::periodic<G, Rate>` (`timer.hpp`) | `pwm_output`, `periodic_timer` | `hal::pwm_slice(pin)`, `hal::pwm_channel(pin)` |
 | `hal::iwdg<G, C>`, `hal::reset_cause()` (`watchdog.hpp`) | `watchdog` | up to 8.3 s (RP2040) or 16.7 s |
 | `hal::flash<>` (`flash.hpp`) | `flash_memory` | interrupts are off during an erase or a program |
@@ -51,7 +52,7 @@ calls `init()`.
 There is no timeout in the bus drivers: compose one with `hal::timeout_after`; a
 stopped operation leaves the buffers alone.
 
-Not there yet: PIO, HSTX for anything but DVI, USB hubs, and DMA for received
+Not there yet: PIO beyond `hal::capture`, HSTX for anything but DVI, USB hubs, and DMA for received
 UART bytes.
 
 ## The second core

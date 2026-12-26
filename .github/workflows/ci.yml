@@ -142,7 +142,7 @@ jobs:
           cpp_link_args = ['-fprofile-instr-generate']
           EOF
           for board in pico pico2; do
-            names="analog buses clocks dma gpio multicore rtc usb usb_host"
+            names="analog buses capture clocks dma gpio multicore rtc usb usb_host"
             if [ "$board" = pico2 ]; then names="$names hstx"; fi
             meson setup "build-$board" --native-file native.ini \
               --cross-file "$RUNNER_TEMP/toolchain.ini" --cross-file "boards/$board.ini"
